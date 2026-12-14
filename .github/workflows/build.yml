@@ -1,0 +1,196 @@
+name: Build Whisper.cpp Windows Vulkan
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      whisper_tag:
+        description: 'Upstream ggml-org/whisper.cpp tag (leave empty for latest)'
+        required: false
+        type: string
+  schedule:
+    # Weekly check every Monday at 06:00 UTC for new upstream whisper.cpp releases
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: write
+
+env:
+  VULKAN_VERSION: 1.4.357.0
+
+jobs:
+  determine-version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve upstream whisper.cpp release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          INPUT_TAG="${{ github.event.inputs.whisper_tag }}"
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            LATEST_URL=$(curl -sILo /dev/null -w '%{url_effective}' "https://github.com/ggml-org/whisper.cpp/releases/latest")
+            TAG="${LATEST_URL##*/}"
+          fi
+
+          if [[ -z "$TAG" || "$TAG" == "latest" ]]; then
+            echo "Failed to resolve upstream whisper.cpp release tag." >&2
+            exit 1
+          fi
+
+          echo "Resolved upstream tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Release $TAG already exists; skipping scheduled rebuild."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+  build-windows-vulkan:
+    name: Build Windows x64 (Vulkan + CPU fallback)
+    needs: determine-version
+    if: ${{ needs.determine-version.outputs.should_build == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone upstream ggml-org/whisper.cpp
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.determine-version.outputs.tag }}"
+          git clone --depth 1 --branch $tag https://github.com/ggml-org/whisper.cpp.git whisper-src
+          $commit = git -C whisper-src rev-parse --short HEAD
+          Add-Content $env:GITHUB_ENV "UPSTREAM_COMMIT=$commit"
+
+      - name: Install LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          Write-Host "Downloading Vulkan SDK ${env:VULKAN_VERSION}..."
+          curl.exe -fL --retry 3 -o $installer $url
+          & $installer --accept-licenses --default-answer --confirm-command install
+          $sdkDir = "C:\VulkanSDK\${env:VULKAN_VERSION}"
+          if (-not (Test-Path $sdkDir)) {
+            $detected = Get-ChildItem "C:\VulkanSDK" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if ($detected) { $sdkDir = $detected }
+          }
+          if (-not (Test-Path $sdkDir)) {
+            throw "Vulkan SDK installation directory not found."
+          }
+          Write-Host "Using VULKAN_SDK=$sdkDir"
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdkDir"
+          Add-Content $env:GITHUB_PATH "$sdkDir\Bin"
+
+      - name: Configure CMake (Vulkan + All CPU variants)
+        shell: pwsh
+        run: |
+          cmake -S whisper-src -B build -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF `
+            -DWHISPER_BUILD_IS_DEV=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DWHISPER_SDL2=OFF `
+            -DWHISPER_BUILD_TESTS=OFF `
+            -DWHISPER_BUILD_SERVER=OFF
+
+      - name: Build Release binaries
+        shell: pwsh
+        run: |
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Verify binaries and package ZIP
+        shell: pwsh
+        run: |
+          $binDir = Resolve-Path "build\bin\Release"
+          $pkgDir = Join-Path $env:RUNNER_TEMP "whisper-vulkan-pkg"
+          if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+          Get-ChildItem $binDir -File | Where-Object { $_.Extension -in ".exe", ".dll" } | ForEach-Object {
+            Copy-Item $_.FullName -Destination $pkgDir -Force
+          }
+          Copy-Item "whisper-src\LICENSE" -Destination $pkgDir -Force
+
+          $required = @("whisper-cli.exe", "ggml-vulkan.dll", "ggml.dll", "ggml-base.dll", "whisper.dll")
+          foreach ($req in $required) {
+            if (-not (Test-Path (Join-Path $pkgDir $req))) {
+              throw "Missing expected output binary: $req"
+            }
+          }
+          if (-not (Get-ChildItem $pkgDir -Filter "ggml-cpu*.dll")) {
+            throw "Missing ggml-cpu*.dll fallback plugin."
+          }
+
+          # Smoke check CLI startup & --version
+          & (Join-Path $pkgDir "whisper-cli.exe") --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "whisper-cli.exe --version exited with code $LASTEXITCODE"
+          }
+
+          $zipOut = Join-Path $env:GITHUB_WORKSPACE "whisper-vulkan-bin-x64.zip"
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipOut -Force
+          $hash = (Get-FileHash $zipOut -Algorithm SHA256).Hash.ToLower()
+          "$hash  whisper-vulkan-bin-x64.zip" | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE "SHA256SUMS.txt") -Encoding ascii
+          Get-ChildItem $pkgDir | Select-Object Name, Length | Format-Table -AutoSize
+          Write-Host "ZIP SHA256: $hash"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-vulkan-bin-x64
+          path: |
+            whisper-vulkan-bin-x64.zip
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ needs.determine-version.outputs.tag }}"
+          $shaLine = (Get-Content "SHA256SUMS.txt" -Raw).Trim()
+          $notes = @(
+            "Automated clean build of **[ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp)** tag ``$tag`` (commit ``${env:UPSTREAM_COMMIT}``) compiled from source via GitHub Actions with **Vulkan GPU acceleration** + universal **x64 CPU fallback** (``-DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON``)."
+            ""
+            "### Included"
+            "- ``whisper-cli.exe`` + ``whisper.dll`` + ``ggml.dll`` + ``ggml-base.dll``"
+            "- ``ggml-vulkan.dll`` (AMD Radeon, Intel Arc/iGPU, NVIDIA GeForce via Vulkan)"
+            "- ``ggml-cpu-*.dll`` variants (automatic CPU fallback if no Vulkan GPU is available)"
+            ""
+            "### Checksum (SHA256)"
+            "``````text"
+            $shaLine
+            "``````"
+          ) -join "`n"
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+
+          if (gh release view $tag --repo "${{ github.repository }}" 2>$null) {
+            gh release upload $tag "whisper-vulkan-bin-x64.zip" "SHA256SUMS.txt" --repo "${{ github.repository }}" --clobber
+            gh release edit $tag --repo "${{ github.repository }}" --notes-file $notesFile
+          } else {
+            gh release create $tag "whisper-vulkan-bin-x64.zip" "SHA256SUMS.txt" `
+              --repo "${{ github.repository }}" `
+              --title "whisper.cpp $tag — Windows x64 Vulkan" `
+              --notes-file $notesFile
+          }
